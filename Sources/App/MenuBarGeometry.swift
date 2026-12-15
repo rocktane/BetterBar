@@ -78,13 +78,16 @@ enum MenuBarGeometry {
         }
     }
 
-    /// The process owning the status icon at an Accessibility point, if any.
-    nonisolated static func iconOwner(at point: CGPoint) -> pid_t? {
-        guard AXIsProcessTrusted(), let element = element(at: point),
-              string(element, kAXSubroleAttribute) == "AXMenuExtra"
-        else { return nil }
+    /// Retain the exact AX element. A later drag may move a sibling into this slot.
+    nonisolated static func pressedIcon(at point: CGPoint) -> PressedIcon? {
+        guard AXIsProcessTrusted(), let element = element(at: point) else { return nil }
+        // NSEvent.timestamp and systemUptime both use seconds since boot.
+        let capturedAt = ProcessInfo.processInfo.systemUptime
+        guard string(element, kAXSubroleAttribute) == "AXMenuExtra" else { return nil }
         var pid: pid_t = 0
-        return AXUIElementGetPid(element, &pid) == .success ? pid : nil
+        guard AXUIElementGetPid(element, &pid) == .success else { return nil }
+        AXUIElementSetMessagingTimeout(element, 0.25)
+        return PressedIcon(pid: pid, capturedAt: capturedAt, element: element)
     }
 
     private nonisolated static func string(_ element: AXUIElement, _ attribute: String) -> String? {
