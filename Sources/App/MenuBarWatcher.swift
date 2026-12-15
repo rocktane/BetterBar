@@ -51,7 +51,7 @@ final class MenuBarWatcher {
         self.sections = sections
         self.preferences = preferences
         self.showContextMenu = showContextMenu
-        placer = IconPlacer(sections: sections, reader: BarReader(sections: sections))
+        placer = IconPlacer(sections: sections, reader: BarReader(sections: sections), separators: separators)
     }
 
     func start() {
@@ -227,6 +227,8 @@ final class MenuBarWatcher {
 
     private func stateChanged(_ state: RevealState) {
         guard state.isRevealing else { return stopClock() }
+        // A new app may have been waiting for the user to reveal the bar.
+        placer.placeNewIcons(checkSeparators: state == .allShown)
         clock = AutoHideClock(delay: preferences.effectiveAutoHideDelay)
         guard timer == nil else { return }
         let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in

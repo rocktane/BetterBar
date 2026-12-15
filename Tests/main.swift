@@ -30,10 +30,12 @@ let interactionDomain = "com.yohan.betterbar.interaction-tests.\(UUID().uuidStri
 let interactionDefaults = UserDefaults(suiteName: interactionDomain)!
 let interaction = SectionController(preferences: Preferences(defaults: interactionDefaults))
 interaction.beginHold()
+check(!interaction.canPlaceNewIcons, "a user drag never starts automatic placement")
 check(interaction.state == .collapsed, "internal hold preserves the user's collapsed state")
 interaction.click(option: false)
 check(interaction.state == .hiddenShown, "click during hold reveals only Hidden")
 interaction.endHold()
+check(interaction.canPlaceNewIcons, "an unrestricted bar permits new icon placement again")
 check(interaction.state == .hiddenShown, "ending hold preserves the latest click")
 interaction.click(option: false)
 check(interaction.state == .collapsed, "second click conceals Hidden")
@@ -82,9 +84,14 @@ let withSeparators = RestrictionPlanner.allowList(state: .collapsed, assignments
                                                   knownBundleIDs: [own], separatorOwner: own)
 check(withSeparators?.contains(own) == false, "separators concealed while collapsed, even though running and installed")
 check(withSeparators?.contains("com.a") == true, "visible apps still allowed with the separators concealed")
-check(RestrictionPlanner.allowList(state: .hiddenShown, assignments: assignments, running: running + [app(own)],
-                                   knownBundleIDs: [], separatorOwner: own)?.contains(own) == false,
-      "separators concealed while only Always Hidden is")
+let partiallyRevealed = RestrictionPlanner.allowList(state: .hiddenShown, assignments: assignments,
+                                                     running: running + [app(own)], knownBundleIDs: [], separatorOwner: own)
+check(partiallyRevealed?.contains(own) == true && partiallyRevealed?.contains("com.h") == true,
+      "macOS must record Hidden and its zero-width separators together when only Always Hidden is concealed")
+check(partiallyRevealed?.contains("com.ah") == false, "showing the separators never reveals Always Hidden")
+check(RestrictionPlanner.allowList(state: .hiddenShown, assignments: assignments, running: [app("com.ah"), app(own)],
+                                   knownBundleIDs: [own], separatorOwner: own)?.contains(own) == false,
+      "keep both boundaries off the bar while all Hidden apps are absent")
 check(RestrictionPlanner.allowList(state: .allShown, assignments: assignments, running: running,
                                    knownBundleIDs: [], separatorOwner: own) == nil, "all shown still releases")
 check(RestrictionPlanner.allowList(state: .collapsed, assignments: [:], running: running,
@@ -237,6 +244,32 @@ do {
           "a separator shift invalidates a missing icon's confirmation even if the boundary later returns")
 }
 
+// macOS persisted the icons while BetterBar was absent. Only the two
+// boundaries should move, and only if the apps already form ordered groups.
+let drifted = [sep("L", 1372), icon("b", 1384, .alwaysHidden), icon("tg", 1417.5, .hidden),
+               sep("R", 1439), icon("shot", 1454, .hidden), icon("v", 1482)]
+let hiddenOwners: Set<String> = ["tg", "shot"]
+check(BarLayout.separatorMove(drifted, hiddenOwners: hiddenOwners) ==
+      BarMove(itemID: "L", fromX: 1372, toX: 1400.75), "restore left boundary without moving Bitwarden")
+let leftFixed = [sep("L", 1396)] + drifted.dropFirst()
+check(BarLayout.separatorMove(leftFixed, hiddenOwners: hiddenOwners) ==
+      BarMove(itemID: "R", fromX: 1439, toX: 1468), "put Shottr back inside by moving only the right boundary")
+let aligned = leftFixed.filter { $0.id != "R" } + [sep("R", 1469)]
+check(BarLayout.separatorMove(aligned, hiddenOwners: hiddenOwners) == nil, "stable boundaries are left alone")
+check(BarLayout.separatorMove(drifted, hiddenOwners: hiddenOwners.union(["missing"])) == nil,
+      "do not infer a boundary from a partial inventory")
+check(BarLayout.separatorMove(drifted + [icon("mixed", 1443, .alwaysHidden)], hiddenOwners: hiddenOwners) == nil,
+      "never reorder interleaved groups")
+check(BarLayout.separatorMove([sep("L", 40), sep("R", 40), icon("h", 60, .hidden)], hiddenOwners: ["h"])?.itemID == "R",
+      "coincident separators can be detected before expanding them")
+let outside = [icon("a", 100, .alwaysHidden), icon("h", 140, .hidden), icon("v", 180)]
+check(BarLayout.separatorMove(outside + [sep("L", 40), sep("R", 60)], hiddenOwners: ["h"]) ==
+      BarMove(itemID: "R", fromX: 60, toX: 160), "both too far left: move the right handle without crossing the left")
+check(BarLayout.separatorMove(outside + [sep("L", 40), sep("R", 160)], hiddenOwners: ["h"]) ==
+      BarMove(itemID: "L", fromX: 40, toX: 120), "a later reveal completes an interrupted two-step repair")
+check(BarLayout.separatorMove(outside + [sep("L", 220), sep("R", 240)], hiddenOwners: ["h"]) ==
+      BarMove(itemID: "L", fromX: 220, toX: 120), "both too far right: move the left handle first")
+
 // New icons: macOS adds them at the far left, in the Always Hidden zone.
 let newIcon = [icon("new", 80), sep("L", 150), sep("R", 150), icon("v", 200), icon("w", 230)]
 let placement = BarLayout.placementMove(newIcon, owners: ["new"])
@@ -246,14 +279,16 @@ check(BarLayout.placementMove([icon("h", 80, .hidden), sep("L", 150), sep("R", 2
       "an app with a section is never moved")
 check(BarLayout.placementMove(newIcon, owners: ["new"], skipping: ["new"]) == nil, "a stuck icon is given up on")
 check(BarLayout.placementMove([icon("new", 80), sep("L", 150)], owners: ["new"]) == nil, "one separator: the bar cannot be read")
-// Separators concealed with the sections: right after the first icon
-// plainly in the Visible zone.
+// Inserting after a visible neighbour while the separators are concealed
+// rewrites the neighbour's distance from the right edge, but not theirs.
 let concealedSeps = [icon("new", 80), icon("v", 200), icon("w", 230)]
-check(BarLayout.placementMove(concealedSeps, owners: ["new"]) == BarMove(itemID: "new", fromX: 80, toX: 215),
-      "separators concealed: after the first Visible icon")
+check(BarLayout.placementMove(concealedSeps, owners: ["new"]) == nil,
+      "never drag past a visible neighbour while both separators are concealed")
+check(BarLayout.misplaced(concealedSeps, owners: ["new"]) == nil,
+      "an unplaced icon remains eligible on reveal")
 let hiddenShownBar = [icon("new", 80), icon("h", 120, .hidden), icon("u", 150), icon("v", 200)]
-check(BarLayout.placementMove(hiddenShownBar, owners: ["new"])?.toX == 175,
-      "Hidden revealed: after the first Visible icon right of every Hidden one")
+check(BarLayout.placementMove(hiddenShownBar, owners: ["new"]) == nil,
+      "missing separator frames must not trigger a drag across Hidden")
 check(BarLayout.placementMove([icon("v", 100), icon("new", 200)], owners: ["new"]) == nil,
       "separators concealed: already right of a Visible icon")
 check(BarLayout.placementMove([icon("new", 80), icon("h", 120, .hidden)], owners: ["new"]) == nil,

@@ -1,7 +1,7 @@
 import AppKit
 import os
 
-/// Puts a brand-new icon in the Visible zone, once.
+/// Places new icons once and restores BetterBar's own separators on a full reveal.
 ///
 /// macOS 27 adds every new icon at the far left of the status area, left of
 /// both separators: in the Always Hidden zone. Its app has no section yet,
@@ -11,10 +11,10 @@ import os
 /// `BarLayout.placementMove`), the way the user would. After that the
 /// app is never moved again: the order of the bar stays the user's.
 ///
-/// Only icons MenuBarAgent currently draws are read and moved: a concealed
-/// icon has a stale frame. The drags move the pointer, which is put back;
-/// they never start while a button or a modifier is held, and any physical
-/// input stops them.
+/// Wait for an unrestricted bar. Dragging while an icon is concealed
+/// changes its neighbours' saved positions without updating its own.
+/// Restore the pointer after a drag. Never start while a button or a
+/// modifier is held, and stop on physical input.
 @MainActor
 final class IconPlacer {
     private static let log = Logger(subsystem: "com.yohan.betterbar", category: "placer")
@@ -24,25 +24,28 @@ final class IconPlacer {
 
     private let sections: SectionController
     private let reader: BarReader
+    private let separators: Separators
+    private var checkOnReveal = false
     private(set) var isPlacing = false
     private var pending = false
 
-    init(sections: SectionController, reader: BarReader) {
+    init(sections: SectionController, reader: BarReader, separators: Separators) {
         self.sections = sections
         self.reader = reader
+        self.separators = separators
     }
 
     static func isOwnEvent(_ event: NSEvent) -> Bool {
         event.cgEvent?.getIntegerValueField(.eventSourceUserData) == eventTag
     }
 
-    /// Checks the apps never seen before. Cheap when there are none: the bar
-    /// is read only for a new app. Called after every inventory scan, so an
-    /// icon that could not be read (not drawn yet, a slow Accessibility
-    /// reply) is looked at again on the next one.
-    func placeNewIcons() {
+    /// Inventory scans only consider new apps. An explicit full reveal also
+    /// requests one check of our boundaries, even if the user is still busy.
+    func placeNewIcons(checkSeparators: Bool = false) {
+        if checkSeparators { checkOnReveal = true }
+        if sections.state != .allShown { checkOnReveal = false }
         guard !isPlacing else { pending = true; return }
-        guard AXIsProcessTrusted(), !candidates().isEmpty else { return }
+        guard sections.canPlaceNewIcons, AXIsProcessTrusted(), checkOnReveal || !candidates().isEmpty else { return }
         Self.log.debug("new apps: \(self.candidates().sorted().joined(separator: " "), privacy: .public)")
         isPlacing = true
         Task {
@@ -63,7 +66,7 @@ final class IconPlacer {
     /// The user is not dragging, clicking or holding a modifier that would
     /// change what a synthetic Cmd-drag does.
     private var isIdle: Bool {
-        !sections.isHolding && NSEvent.pressedMouseButtons == 0
+        sections.canPlaceNewIcons && NSEvent.pressedMouseButtons == 0
             && NSEvent.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
             && CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: Self.anyInput) >= Self.quietPeriod
     }
@@ -79,9 +82,10 @@ final class IconPlacer {
             return retryLater()
         }
         var items = await reader.settledItems()
+        guard sections.canPlaceNewIcons else { return }
         let owners = candidates().intersection(items.map(\.owner))
         Self.log.debug("new apps drawn: \(owners.sorted().joined(separator: " "), privacy: .public) bar: \(items.map { "\($0.owner)@\(Int($0.midX))" }.joined(separator: " "), privacy: .public)")
-        guard !owners.isEmpty else { return }
+        guard checkOnReveal || !owners.isEmpty else { return }
 
         // Apps already in their zone (or with a section the user chose) are
         // never moved; only misplaced Visible icons are.
@@ -102,11 +106,48 @@ final class IconPlacer {
             if next == items { stuck.insert(move.itemID) }
             items = next
         }
-        // The bar could not tell where the icons belong (a separator not
-        // read, no Visible icon to go by): look again on the next scan.
-        guard BarLayout.misplaced(items, owners: placed) != nil else { return }
+        // A restriction or a missing separator leaves the placement pending.
+        guard sections.canPlaceNewIcons, BarLayout.misplaced(items, owners: placed) != nil else { return }
         // One attempt per app: whatever happens next is the user's choice.
         sections.preferences.markPlaced(placed)
+        if checkOnReveal {
+            checkOnReveal = false
+            await restoreSeparators(ifNeeded: items)
+        }
+    }
+
+    /// Once per explicit full reveal. Never reveal a section for a repair
+    /// or compete with a real drag. Expand the handles only if out of place.
+    private func restoreSeparators(ifNeeded items: [BarItem]) async {
+        let hidden = Set(sections.apps.map(\.id).filter { sections.preferences.section(for: $0) == .hidden })
+        guard sections.state == .allShown,
+              BarLayout.separatorMove(items, hiddenOwners: hidden) != nil else { return }
+        // A new icon's drag may have reset the idle clock. Keep the request
+        // until the bar is quiet, then read a fresh layout before acting.
+        guard isIdle, !interrupted else {
+            checkOnReveal = true
+            return retryLater()
+        }
+        separators.show(true, style: .space)
+        defer { if !sections.isHolding { separators.show(false) } }
+        for attempt in 0..<2 {
+            let current = await reader.settledItems(requireStable: true)
+            guard sections.state == .allShown, !interrupted,
+                  let move = BarLayout.separatorMove(current, hiddenOwners: hidden),
+                  let y = reader.midY[move.itemID] else { return }
+            // The previous synthetic drag can reset the system idle clock.
+            // Keep watching for physical input throughout this short wait.
+            if attempt > 0 {
+                let elapsed = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: Self.anyInput)
+                if elapsed < Self.quietPeriod {
+                    try? await Task.sleep(for: .seconds(Self.quietPeriod - elapsed))
+                }
+            }
+            guard sections.state == .allShown, isIdle, !interrupted,
+                  await drag(move, y: y, separator: true) else { return }
+        }
+        // Let the final drop settle before returning to zero width.
+        try? await Task.sleep(for: .milliseconds(500))
     }
 
     // MARK: User input
@@ -162,7 +203,7 @@ final class IconPlacer {
     /// input stops it: before the press nothing is posted, during the drag
     /// the button is released where it is. The pointer is put back unless
     /// the user moved it. Returns whether the drag ran to its end.
-    private func drag(_ move: BarMove, y: Double) async -> Bool {
+    private func drag(_ move: BarMove, y: Double, separator: Bool = false) async -> Bool {
         // Posted at the session level from a private source: at the HID
         // level, the Command flag of these events would stay in the
         // hardware modifier state and turn the user's keys into shortcuts.
@@ -198,6 +239,14 @@ final class IconPlacer {
 
         post(.mouseMoved, x: move.fromX, command: false)
         await pause(40)
+        if separator {
+            // Check the actual target immediately before pressing. A neighbour
+            // may have moved into the slot since the last stable inventory.
+            let point = CGPoint(x: move.fromX, y: y)
+            let hit = await Task.detached { MenuBarGeometry.pressedIcon(at: point) }.value
+            guard hit?.pid == ProcessInfo.processInfo.processIdentifier,
+                  sections.state == .allShown else { restorePointer(); return false }
+        }
         guard !interrupted, isIdle else { restorePointer(); return false }
         post(.leftMouseDown, x: move.fromX)
         await pause(80)

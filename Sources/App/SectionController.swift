@@ -6,8 +6,7 @@ import os
 /// it, the assignments and the running apps.
 ///
 /// A section is a property of the app, chosen by a Cmd-drop or in Settings.
-/// Hiding goes through the restriction, wherever the icons are: BetterBar
-/// never moves them.
+/// Hiding goes through the restriction, wherever the icons are.
 @MainActor
 @Observable
 final class SectionController {
@@ -104,6 +103,13 @@ final class SectionController {
     /// Whether everything is revealed for a Cmd-drag, not because the user
     /// asked.
     var isHolding: Bool { holding }
+
+    /// A synthetic drag rewrites positions for every drawn icon. Even with
+    /// both separators present, an icon in Always Hidden could then end up
+    /// between them. Don't race a pending collapse or a user's drag.
+    var canPlaceNewIcons: Bool {
+        !holding && deferredApply == nil && !restriction.isActive
+    }
 
     /// Reveals everything, so that every zone can receive an icon and the
     /// drop can be read.

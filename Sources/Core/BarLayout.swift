@@ -47,10 +47,6 @@ enum BarLayout {
         return .visible
     }
 
-    static func separatorMidXs(_ items: [BarItem]) -> [Double] {
-        items.filter { $0.kind == .separator }.map(\.midX).sorted()
-    }
-
     /// One observation of the pressed icon and both boundaries. Compare
     /// the geometry, since a moving icon can spend several reads in one zone.
     struct DropPosition: Equatable {
@@ -66,17 +62,43 @@ enum BarLayout {
         }
     }
 
+    /// Recover after macOS recorded the icons while BetterBar was absent.
+    /// Only our own separators can move. If the existing apps don't already
+    /// form three ordered groups, no pair of boundaries describes the bar.
+    static func separatorMove(_ items: [BarItem], hiddenOwners: Set<String>) -> BarMove? {
+        let ordered = items.sorted { $0.midX < $1.midX }
+        let separators = ordered.filter { $0.kind == .separator }
+        let hidden = ordered.filter { $0.kind == .icon(.hidden) }
+        guard separators.count == 2, let first = hidden.first, let last = hidden.last,
+              Set(hidden.map(\.owner)) == hiddenOwners else { return nil }
+        let left = separators[0], right = separators[1]
+        let before = ordered.last { $0.kind == .icon(.alwaysHidden) }
+        let after = ordered.first { $0.kind == .icon(.visible) }
+        guard (before?.midX ?? -.infinity) < first.midX, last.midX < (after?.midX ?? .infinity) else { return nil }
+
+        // If both boundaries are too far left, move the right one first.
+        // Crossing the other separator would swap their roles on the next read.
+        if left.midX > first.midX || (left.midX < (before?.midX ?? -.infinity) && right.midX > first.midX) {
+            let previous = ordered.last { $0.kind != .separator && $0.midX < first.midX }
+            let target = previous.map { ($0.midX + first.midX) / 2 } ?? first.midX - edgeMargin
+            return BarMove(itemID: left.id, fromX: left.midX, toX: target)
+        }
+        if right.midX < last.midX || right.midX > (after?.midX ?? .infinity) {
+            let next = ordered.first { $0.kind != .separator && $0.midX > last.midX }
+            let target = next.map { ($0.midX + last.midX) / 2 } ?? last.midX + edgeMargin
+            return BarMove(itemID: right.id, fromX: right.midX, toX: target)
+        }
+        return nil
+    }
+
     /// The next drag putting a newly seen Visible icon of one of `owners`
     /// in the Visible zone, or nil when there is none left. Only Visible
     /// icons are moved: an app that already has a section was placed by the
     /// user.
     ///
-    /// With both separators drawn, the icon goes right after them. While a
-    /// restriction conceals them (their frames are then stale), it goes
-    /// right after the first drawn icon that is plainly in the Visible zone:
-    /// a Visible app's icon right of every drawn icon of a concealable
-    /// section. MenuBarAgent then records the new icon right of that one, so
-    /// right of the concealed separator.
+    /// Insert immediately after the right separator. A visible neighbour
+    /// cannot substitute for a missing boundary: dragging past it rewrites
+    /// its saved position relative to any concealed items.
     ///
     /// Observed on macOS 27: while an icon is dragged, it passes a neighbour
     /// once the pointer crosses that neighbour's centre, measured where the
@@ -98,22 +120,13 @@ enum BarLayout {
     }
 
     /// The Visible icons of `owners` outside the Visible zone, left to right,
-    /// and the item they go right after; nil when the bar cannot tell (one
-    /// separator, or separators concealed and no Visible icon to go by).
+    /// and the item they go right after. Wait for both separators.
     static func misplaced(_ items: [BarItem], owners: Set<String>) -> (anchor: BarItem, icons: [BarItem])? {
         let ordered = items.sorted { $0.midX < $1.midX }
         let movable = ordered.filter { owners.contains($0.owner) && $0.kind == .icon(.visible) }
-        let seps = separatorMidXs(ordered)
-        if seps.count == 2, let right = ordered.last(where: { $0.kind == .separator }) {
-            return (right, movable.filter { zone(atX: $0.midX, separatorMidXs: seps) != .visible })
-        }
-        guard seps.isEmpty else { return nil }
-        let concealable = ordered.filter { if case .icon(let section) = $0.kind { section != .visible } else { false } }
-        let edge = concealable.last?.midX ?? -.infinity
-        guard let first = ordered.first(where: {
-            $0.kind == .icon(.visible) && !owners.contains($0.owner) && $0.midX > edge
-        }) else { return nil }
-        return (first, movable.filter { $0.midX < first.midX })
+        let separators = ordered.filter { $0.kind == .separator }
+        guard separators.count == 2, let right = separators.last else { return nil }
+        return (right, movable.filter { $0.midX < right.midX })
     }
 
     /// Past the last item, any point beyond its centre will do.
