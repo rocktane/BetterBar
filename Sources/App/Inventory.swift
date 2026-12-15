@@ -62,7 +62,7 @@ enum Inventory {
         }
     }
 
-    private nonisolated static func frames(pid: pid_t) -> [CGRect] {
+    nonisolated static func frames(pid: pid_t) -> [CGRect] {
         let element = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(element, 0.25)
         var bar: AnyObject?
@@ -73,17 +73,19 @@ enum Inventory {
         guard AXUIElementCopyAttributeValue(bar as! AXUIElement, kAXChildrenAttribute as CFString, &children) == .success,
               let icons = children as? [AXUIElement]
         else { return [] }
-        return icons.compactMap { icon in
-            var position: AnyObject?, size: AnyObject?
-            var point = CGPoint.zero, extent = CGSize.zero
-            guard AXUIElementCopyAttributeValue(icon, kAXPositionAttribute as CFString, &position) == .success,
-                  AXUIElementCopyAttributeValue(icon, kAXSizeAttribute as CFString, &size) == .success,
-                  AXValueGetValue(position as! AXValue, .cgPoint, &point),
-                  AXValueGetValue(size as! AXValue, .cgSize, &extent),
-                  point.x >= 0
-            else { return nil }
-            return CGRect(origin: point, size: extent)
-        }
+        return icons.compactMap(frame(of:))
+    }
+
+    nonisolated static func frame(of icon: AXUIElement) -> CGRect? {
+        var position: AnyObject?, size: AnyObject?
+        var point = CGPoint.zero, extent = CGSize.zero
+        guard AXUIElementCopyAttributeValue(icon, kAXPositionAttribute as CFString, &position) == .success,
+              AXUIElementCopyAttributeValue(icon, kAXSizeAttribute as CFString, &size) == .success,
+              AXValueGetValue(position as! AXValue, .cgPoint, &point),
+              AXValueGetValue(size as! AXValue, .cgSize, &extent),
+              point.x >= 0
+        else { return nil }
+        return CGRect(origin: point, size: extent)
     }
 
     /// Bundle identifiers of installed apps that MenuBarAgent can identify.

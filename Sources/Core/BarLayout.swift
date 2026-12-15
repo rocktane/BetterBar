@@ -51,12 +51,19 @@ enum BarLayout {
         items.filter { $0.kind == .separator }.map(\.midX).sorted()
     }
 
-    /// Where a Cmd-dragged icon of `owner` landed: the zone of the app's
-    /// icon closest to the drop point (an app such as Stats has several).
-    static func droppedSection(_ items: [BarItem], owner: String, dropX: Double) -> BarSection? {
-        let icons = items.filter { $0.owner == owner && $0.kind != .separator && $0.kind != .fixed }
-        guard let icon = icons.min(by: { abs($0.midX - dropX) < abs($1.midX - dropX) }) else { return nil }
-        return zone(atX: icon.midX, separatorMidXs: separatorMidXs(items))
+    /// One observation of the pressed icon and both boundaries. Compare
+    /// the geometry, since a moving icon can spend several reads in one zone.
+    struct DropPosition: Equatable {
+        let icon: CGRect
+        let separators: [CGRect]
+
+        var section: BarSection? {
+            let bounds = separators.map { Double($0.midX) }.sorted()
+            guard bounds.count == 2, bounds[0] < bounds[1], !icon.isEmpty,
+                  !bounds.contains(where: { icon.minX <= $0 && $0 <= icon.maxX })
+            else { return nil }
+            return zone(atX: icon.midX, separatorMidXs: bounds)
+        }
     }
 
     /// The next drag putting a newly seen Visible icon of one of `owners`

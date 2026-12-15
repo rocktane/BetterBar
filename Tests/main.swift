@@ -137,16 +137,105 @@ check(BarLayout.zone(atX: 170, separatorMidXs: [200, 150]) == .hidden, "between"
 check(BarLayout.zone(atX: 250, separatorMidXs: [150, 200]) == .visible, "right of both")
 check(BarLayout.zone(atX: 250, separatorMidXs: [150]) == nil, "missing separator")
 
-let stats = [sep("L", 150), sep("R", 200), icon("s1", 170, owner: "stats"), icon("s2", 230, owner: "stats"), icon("s3", 260, owner: "stats")]
-check(BarLayout.droppedSection(stats, owner: "stats", dropX: 175) == .hidden, "nearest icon of a multi-icon app")
-check(BarLayout.droppedSection(stats, owner: "other", dropX: 175) == nil, "no icon")
+func position(_ x: CGFloat, _ boundaries: [CGFloat] = [150, 200]) -> BarLayout.DropPosition {
+    BarLayout.DropPosition(icon: CGRect(x: x - 10, y: 0, width: 20, height: 24),
+                           separators: boundaries.map { CGRect(x: $0 - 4, y: 0, width: 8, height: 24) })
+}
+check(position(100).section == .alwaysHidden, "left of both separators")
+check(position(170).section == .hidden, "between the separators")
+check(position(250).section == .visible, "right of both separators")
+check(position(100, [150]).section == nil, "missing separator")
+check(position(100, [150, 150]).section == nil, "collapsed separator frames cannot confirm a drop")
+check(position(149).section == nil, "an icon still crossing a separator cannot confirm a drop")
 
-check(BarLayout.droppedSection(stats, owner: "stats", dropX: 255) == .visible, "drop right of both separators")
-let leftDrop = [icon("a", 100, .visible), sep("L", 150), sep("R", 200)]
-check(BarLayout.droppedSection(leftDrop, owner: "a", dropX: 105) == .alwaysHidden, "zone comes from the position, not the saved section")
-check(BarLayout.droppedSection([icon("a", 100), sep("L", 150)], owner: "a", dropX: 100) == nil, "missing separator")
-let apple = BarItem(id: "clock", owner: "com.apple.MenuBarAgent", kind: .fixed, minX: 90, maxX: 110)
-check(BarLayout.droppedSection([apple, sep("L", 150), sep("R", 200)], owner: "com.apple.MenuBarAgent", dropX: 100) == nil, "Apple's items get no section")
+// The injected reader uses object identity. No real AX reads or interactions.
+func testIcon(_ pid: pid_t, capturedAt: TimeInterval = 1) -> PressedIcon {
+    PressedIcon(pid: pid, capturedAt: capturedAt, element: AXUIElementCreateApplication(pid))
+}
+func drop(_ lookup: IconDrop.Lookup) -> IconDrop {
+    IconDrop(lookup: lookup, dragStartedAt: 2)
+}
+func snapshot(_ xs: [String: CGFloat], _ boundaries: [CGFloat] = [150, 200]) -> IconDrop.Snapshot {
+    IconDrop.Snapshot(separators: position(0, boundaries).separators, frames: xs.mapValues { position($0).icon })
+}
+do {
+    let first = testIcon(2, capturedAt: 1.035), sibling = testIcon(2)
+    var press = MenuBarWatcher.Press(icon: Task { first }, origin: .zero)
+    check(!press.beginDrag(at: CGPoint(x: 0.5, y: 0), timestamp: 1.008), "trackpad jitter is not a drag")
+    check(press.beginDrag(at: CGPoint(x: 5, y: 0), timestamp: 1.050), "crossing the threshold starts a drag")
+    check(!press.beginDrag(at: CGPoint(x: 10, y: 0), timestamp: 1.090), "later motion cannot restart a drag")
+    check(press.drop?.dragStartedAt == 1.050, "the capture deadline is threshold crossing, not sub-point motion")
+    let drops = [
+        drop(Task { try? await Task.sleep(for: .milliseconds(20)); return testIcon(1) }),
+        drop(Task { sibling }),
+        drop(Task { testIcon(3) }), // unassignable
+        press.drop!,
+        drop(Task { testIcon(4, capturedAt: 3) }), // another icon now occupies the original point
+    ]
+    var reads = 0
+    let results = await IconDrop.sections(for: drops, appForPID: { pid in
+        switch pid {
+        case 1: app("a")
+        case 2: app("stats", icons: 2)
+        case 4: app("neighbour")
+        default: nil
+        }
+    }) { icons in
+        check(icons.count == 2 && icons["stats"] === first, "track the last pressed icon after its sibling shifts")
+        reads += 1
+        switch reads {
+        case 1, 2: return snapshot([:], []) // missing separators
+        case 3: return snapshot(["stats": 240, "a": 100])
+        case 4: return snapshot(["stats": 225, "a": 100]) // both Visible, still moving
+        case 5: return snapshot(["stats": 170, "a": 100], [150, 210])
+        default: return snapshot(["stats": 170, "a": 100])
+        }
+    }
+    let domain = "com.yohan.betterbar.drop-tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: domain)!
+    let prefs = Preferences(defaults: defaults)
+    prefs.setSection(.hidden, for: app("other"))
+    for (app, section) in results { prefs.setSection(section, for: app) }
+    let saved = Preferences(defaults: defaults).assignments
+    check(reads == 7, "the icon and separators must stop moving before confirmation")
+    check(saved == ["a": .alwaysHidden, "stats": .hidden, "other": .hidden],
+          "late metadata survives, a late hit is ignored and the last valid drop wins")
+    for state: RevealState in [.collapsed, .hiddenShown, .collapsed, .allShown] {
+        let allowed = RestrictionPlanner.allowList(state: state, assignments: saved,
+            running: [app("a"), app("stats"), app("other"), app("visible")], knownBundleIDs: [])
+        check((allowed?.contains("a") ?? true) == (state == .allShown), "Always Hidden follows Option-click")
+        check((allowed?.contains("stats") ?? true) == state.isRevealing, "Hidden follows each reveal")
+        check(allowed?.contains("visible") ?? true, "Visible stays visible")
+    }
+    defaults.removePersistentDomain(forName: domain)
+}
+
+do {
+    let drops = [1, 2, 3].map { pid in drop(Task { testIcon(pid_t(pid)) }) }
+    var reads = 0
+    let results = await IconDrop.sections(for: drops, appForPID: { app(String($0)) }) { _ in
+        reads += 1
+        // App 3 is never readable. On the final read app 1 is missing
+        // while app 2 has actually moved, invalidating its confirmation.
+        if reads == 12 { return snapshot(["2": 220]) }
+        return snapshot(["1": 170, "2": 100])
+    }
+    check(results.count == 1 && results.first?.0.id == "1" && results.first?.1 == .hidden,
+          "an AX miss preserves a confirmed drop, a conflicting observation invalidates it")
+}
+
+do {
+    let drops = [drop(Task { testIcon(1) }), drop(Task { testIcon(2) })]
+    var reads = 0
+    let results = await IconDrop.sections(for: drops, appForPID: { app(String($0)) }) { _ in
+        reads += 1
+        if reads <= 2 { return snapshot(["1": 170]) }
+        if reads == 3 { return snapshot([:], [185, 200]) }
+        return snapshot(["2": 240])
+    }
+    check(results.count == 1 && results.first?.0.id == "2",
+          "a separator shift invalidates a missing icon's confirmation even if the boundary later returns")
+}
 
 // New icons: macOS adds them at the far left, in the Always Hidden zone.
 let newIcon = [icon("new", 80), sep("L", 150), sep("R", 150), icon("v", 200), icon("w", 230)]

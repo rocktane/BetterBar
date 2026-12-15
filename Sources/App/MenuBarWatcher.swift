@@ -11,7 +11,6 @@ final class MenuBarWatcher {
     private let sections: SectionController
     private let preferences: Preferences
     private let separators = Separators()
-    private let reader: BarReader
     private let placer: IconPlacer
     private let showContextMenu: (NSPoint) -> Void
 
@@ -24,21 +23,35 @@ final class MenuBarWatcher {
     private var lastBusy = false
 
     /// A Cmd-press on an icon, which becomes a drag once the pointer moves.
-    private struct Press { var pid: pid_t?; let origin: NSPoint; var dragging = false }
+    struct Press {
+        let icon: IconDrop.Lookup
+        let origin: NSPoint
+        private(set) var drop: IconDrop?
+        var dragging: Bool { drop != nil }
+
+        mutating func beginDrag(at point: NSPoint, timestamp: TimeInterval) -> Bool {
+            // Small movements during a click leave the bar in place. AX
+            // can still identify the icon until we cross the threshold.
+            guard !dragging, hypot(point.x - origin.x, point.y - origin.y) > BarLayout.dragThreshold
+            else { return false }
+            drop = IconDrop(lookup: icon, dragStartedAt: timestamp)
+            return true
+        }
+    }
     private var pressGeneration = 0
     private var press: Press?
     /// From the first Cmd-drag until Command is released: everything stays
     /// revealed and the separators drawn, so that several icons can be
     /// dropped in a row.
     private var cmdDragSession = false
-    private var dropsInFlight = 0
+    private var pendingDrops: [IconDrop] = []
+    private var dropTask: Task<Void, Never>?
 
     init(sections: SectionController, preferences: Preferences, showContextMenu: @escaping (NSPoint) -> Void) {
         self.sections = sections
         self.preferences = preferences
         self.showContextMenu = showContextMenu
-        reader = BarReader(sections: sections)
-        placer = IconPlacer(sections: sections, reader: reader)
+        placer = IconPlacer(sections: sections, reader: BarReader(sections: sections))
     }
 
     func start() {
@@ -57,6 +70,7 @@ final class MenuBarWatcher {
     }
 
     func stop() {
+        dropTask?.cancel()
         monitors.forEach(NSEvent.removeMonitor)
         monitors.removeAll()
         separators.show(false)
@@ -74,20 +88,32 @@ final class MenuBarWatcher {
 
         switch event.type {
         case .leftMouseDown, .rightMouseDown: mouseDown(event)
-        case .leftMouseDragged: mouseDragged()
+        case .leftMouseDragged: mouseDragged(event)
         case .leftMouseUp: mouseUp()
         case .flagsChanged: endCmdDragSessionIfDone()
         default: break
         }
     }
 
+    /// The pointer may already be over a neighbour when the monitor runs.
+    private func location(of event: NSEvent) -> NSPoint {
+        guard let point = event.cgEvent?.location else { return NSEvent.mouseLocation }
+        return NSPoint(x: point.x, y: MenuBarGeometry.primaryHeight - point.y)
+    }
+
     private func mouseDown(_ event: NSEvent) {
         pendingMenu?.cancel()
+        if press?.dragging == true {
+            guard event.type == .leftMouseDown else { return }
+            // Missed the previous mouse-up. Resume any earlier drops whose
+            // read was interrupted, without inventing a drop for this one.
+            if !pendingDrops.isEmpty { resolvePendingDrops() }
+        }
         press = nil
         pressGeneration += 1
         // Command released while its key-up went unseen.
         endCmdDragSessionIfDone()
-        let point = NSEvent.mouseLocation
+        let point = location(of: event)
         guard let probes = MenuBarGeometry.probePoints(for: point) else {
             collapseAfterOutsideClick(at: point)
             return
@@ -99,13 +125,14 @@ final class MenuBarWatcher {
             guard event.type == .leftMouseDown else { return }
             // Track the press at once; which app owns the icon is resolved
             // in the background and is needed only at the drop.
-            press = Press(pid: nil, origin: point)
-            Task.detached { [probe = probes[0]] in
-                let pid = MenuBarGeometry.iconOwner(at: probe)
-                await MainActor.run {
-                    guard self.pressGeneration == generation else { return }
-                    if pid == nil { self.press = nil } else { self.press?.pid = pid }
-                }
+            let icon = Task.detached(priority: .userInitiated) { [probe = probes[0]] in
+                MenuBarGeometry.pressedIcon(at: probe)
+            }
+            press = Press(icon: icon, origin: point)
+            Task {
+                guard await icon.value == nil, self.pressGeneration == generation,
+                      self.press?.dragging == false else { return }
+                self.press = nil
             }
             return
         }
@@ -142,12 +169,11 @@ final class MenuBarWatcher {
         sections.collapse()
     }
 
-    private func mouseDragged() {
-        guard var current = press, !current.dragging else { return }
-        let point = NSEvent.mouseLocation
-        guard hypot(point.x - current.origin.x, point.y - current.origin.y) > BarLayout.dragThreshold else { return }
-        current.dragging = true
-        press = current
+    private func mouseDragged(_ event: NSEvent) {
+        guard press?.beginDrag(at: location(of: event), timestamp: event.timestamp) == true else { return }
+        // The layout is moving again. Keep the pending drops and read them
+        // together once this drag ends.
+        dropTask?.cancel()
         guard !cmdDragSession else { return }
         cmdDragSession = true
         Self.log.debug("cmd-drag: revealed until Command is released")
@@ -158,29 +184,25 @@ final class MenuBarWatcher {
     private func mouseUp() {
         guard let finished = press else { return }
         press = nil
-        guard finished.dragging else { return }
-        let dropX = Double(NSEvent.mouseLocation.x)
-        dropsInFlight += 1
-        Task {
-            await self.completeDrop(pid: finished.pid, dropX: dropX)
-            self.dropsInFlight -= 1
-            self.endCmdDragSessionIfDone()
-        }
+        guard let drop = finished.drop else { return }
+        pendingDrops.append(drop)
+        resolvePendingDrops()
     }
 
-    /// Reads where the icon actually landed (macOS snaps it to a slot), while
-    /// everything is still revealed and the separators are still drawn. No
-    /// icon is moved: the app's other icons stay where the user left them.
-    private func completeDrop(pid: pid_t?, dropX: Double) async {
-        guard let app = pid.flatMap(Self.assignableApp(pid:)),
-              let section = BarLayout.droppedSection(await reader.settledItems(), owner: app.id, dropX: dropX)
-        else { return }
-        sections.setSection(section, for: app)
+    private func resolvePendingDrops() {
+        dropTask = Task {
+            let results = await IconDrop.sections(for: pendingDrops, appForPID: Self.assignableApp)
+            guard !Task.isCancelled else { return }
+            for (app, section) in results { sections.setSection(section, for: app) }
+            pendingDrops.removeAll()
+            dropTask = nil
+            endCmdDragSessionIfDone()
+        }
     }
 
     /// Conceals again once Command is up and every drop has been read.
     private func endCmdDragSessionIfDone() {
-        guard cmdDragSession, dropsInFlight == 0, press?.dragging != true,
+        guard cmdDragSession, pendingDrops.isEmpty, press?.dragging != true,
               !NSEvent.modifierFlags.contains(.command)
         else { return }
         cmdDragSession = false
