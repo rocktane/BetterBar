@@ -4,9 +4,10 @@ Gestionnaire de la barre des menus pour macOS 27. Les icônes sont réparties en
 
 ## Utilisation
 
-- **⌘-glisser une icône** affiche les séparateurs et affecte son app à la section où tu la déposes. Toutes les icônes d’une même app sont masquées ou affichées ensemble. BetterBar ne déplace pas les icônes : leur ordre reste le tien, et un déplacement sans ⌘ ne change pas la section. Seule exception : macOS ajoute toute nouvelle icône tout à gauche, dans la zone Toujours masqué ; BetterBar la ⌘-glisse une seule fois juste après les séparateurs, dans la zone Visible, pour qu’elle ne passe pas à gauche des sections révélées.
+- **⌘-glisser une icône** affiche les séparateurs et affecte son app à la section où tu la déposes. Toutes les icônes d’une même app sont masquées ou affichées ensemble. BetterBar ne déplace pas les icônes : leur ordre reste le tien, et un déplacement sans ⌘ ne change pas la section. Seule exception : macOS ajoute toute nouvelle icône tout à gauche, dans la zone Toujours masqué ; BetterBar attend que toutes les sections soient affichées pour la placer une seule fois à droite des séparateurs. En attendant, elle reste accessible à gauche. Un ⌥-clic dans un espace vide permet de tout afficher.
 - **Cliquer dans un espace vide** affiche ou masque la section Masqué. **⌥-cliquer** affiche ou masque toutes les sections.
 - Le deuxième clic d’un double clic (et les suivants) est ignoré : le premier clic agit normalement. En dehors d’un ⌘-glisser, seul **⌥-clic** révèle la section Toujours masqué.
+- **Si macOS a décalé les séparateurs**, un ⌥-clic qui affiche toutes les sections permet à BetterBar de les recaler au repos. Il déplace uniquement ses deux repères si les icônes sont déjà groupées par section. Si les groupes sont mélangés, utilise ⌘-glisser pour rétablir leur ordre.
 - **Cliquer droit dans un espace vide** ouvre le menu Réglages et Quitter.
 - Le masquage automatique et son délai se règlent dans la fenêtre de réglages. Un menu ouvert suspend le masquage. Un clic hors de la barre des menus masque aussitôt, sauf dans un menu ou une fenêtre ouverts depuis une icône.
 - Les séparateurs peuvent être un chevron, un point ou un espace. Ils apparaissent pendant le ⌘-glisser et restent affichés, avec toutes les sections, tant que ⌘ est enfoncé : on peut déposer plusieurs icônes à la suite.

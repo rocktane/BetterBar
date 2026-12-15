@@ -122,14 +122,10 @@ enum RestrictionPlanner {
     /// an app launched while collapsed shows up immediately instead of
     /// waiting for the next refresh.
     ///
-    /// BetterBar's own separators (`separatorOwner`) are concealed whenever
-    /// a restriction is held. Observed on macOS 27: when MenuBarAgent
-    /// records the bar again (after a drag, or when a new app's icon first
-    /// appears), it rewrites the place of every drawn item from the bar as
-    /// drawn, and keeps the old place of concealed ones. A separator left
-    /// drawn while the Hidden icons are concealed is recorded right next to
-    /// the other one, and those icons come back left of both: in the Always
-    /// Hidden zone. Concealed with them, the separators keep their place.
+    /// Keep the zero-width separators in the same visibility group as Hidden.
+    /// MenuBarAgent rewrites right-edge distances only for drawn items.
+    /// Recording the separators alone collapses the interval. Recording the
+    /// icons alone lets them cross either stale boundary as the bar changes.
     static func allowList(
         state: RevealState,
         assignments: [String: BarSection],
@@ -149,7 +145,14 @@ enum RestrictionPlanner {
         var allowed = knownBundleIDs.union(SystemHosts.bundleIDs)
         for app in running { if let id = app.bundleID { allowed.insert(id) } }
         allowed.subtract(concealedKeys)
-        if let separatorOwner { allowed.remove(separatorOwner) }
+        if let separatorOwner {
+            if !concealedSections.contains(.hidden), running.contains(where: { assignments[$0.id] == .hidden }) {
+                allowed.insert(separatorOwner)
+            } else {
+                // Don't collapse the gap while every Hidden app is away.
+                allowed.remove(separatorOwner)
+            }
+        }
         return allowed
     }
 }

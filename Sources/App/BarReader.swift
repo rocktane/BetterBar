@@ -17,7 +17,7 @@ final class BarReader {
 
     /// Reads the bar once it has stopped moving: MenuBarAgent takes a few
     /// hundred milliseconds to settle after a drop.
-    func settledItems() async -> [BarItem] {
+    func settledItems(requireStable: Bool = false) async -> [BarItem] {
         // MenuBarAgent applies a drop only after a while; until then two
         // reads agree on the old layout.
         try? await Task.sleep(for: .milliseconds(500))
@@ -28,7 +28,7 @@ final class BarReader {
             if current == previous { return current }
             previous = current
         }
-        return previous ?? []
+        return requireStable ? [] : previous ?? []
     }
 
     private func items() async -> [BarItem] {
